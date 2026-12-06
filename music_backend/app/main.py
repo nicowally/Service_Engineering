@@ -4,10 +4,11 @@ from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import func, or_, select, text
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.database import get_db
 from app.models import (
     CollectionEntry,
@@ -20,23 +21,39 @@ from app.models import (
     User,
     UserRole,
 )
+from app.security import HttpUrlStr, InputModel, install_security, logger, reject_nul
 
 app = FastAPI(
     title="Music Collection Manager API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "Backend für die Verwaltung einer persönlichen Musiksammlung "
-        "(KV Service Engineering, Übung 1).\n\n"
-        "Testuser: `admin` (Rolle admin), `anna`, `ben` (Rolle user)."
+        "(KV Service Engineering, Übung 1–3).\n\n"
+        "Testuser: `admin` (Rolle admin), `anna`, `ben` (Rolle user).\n\n"
+        "**Hinweis:** Der Header `X-Username` simuliert nur einen Login und ist "
+        "keine Authentifizierung (siehe `security/README.md`)."
     ),
+    # Übung 3 (OWASP API9): API-Doku in Produktion abschaltbar (DOCS_ENABLED=false)
+    docs_url="/docs" if settings.docs_enabled else None,
+    redoc_url="/redoc" if settings.docs_enabled else None,
+    openapi_url="/openapi.json" if settings.docs_enabled else None,
 )
 
+# Übung 3: Security-Header, Rate Limiting und sichere Fehlerantworten (siehe app/security.py)
+install_security(app, rate_limit_per_minute=settings.rate_limit_per_minute)
+
 DB = Annotated[Session, Depends(get_db)] #mit Annotated rein nur Anmerkung. Python liest das nicht
-                                         #aber fastapi schon, mit Depend(get_db) wird methode aufgerufen
+#aber fastapi schon, mit Depend(get_db) wird methode aufgerufen
+
+# Übung 3 (OWASP API4): Obergrenzen, damit niemand beliebig große Daten schicken kann
+MAX_DURATION_SECONDS = 86_400  # 24 Stunden – vorher lösten riesige Zahlen einen 500er in der DB aus
+MAX_DESCRIPTION_LENGTH = 5_000
+MAX_TRACKS_PER_ITEM = 500
 
 
 # ===========================================================================
 # 1. DTOs // beschreibt wie die Daten aussehen müssen, was in den hilfsfunktionen übergeben werden muss
+#    Übung 3: Request-Bodys erben von InputModel -> keine unbekannten Felder, keine NUL-Zeichen
 # ===========================================================================
 class ORM(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -48,7 +65,7 @@ class UserRead(ORM):
     role: UserRole
 
 
-class TrackCreate(BaseModel):
+class TrackCreate(InputModel):
     """Einzelnen Song anlegen."""
 
     title: str = Field(min_length=1, max_length=255)
@@ -56,10 +73,10 @@ class TrackCreate(BaseModel):
     album_name: str | None = Field(default=None, max_length=255)
     genre: str | None = Field(default=None, max_length=100)
     release_year: int | None = Field(default=None, ge=1000, le=9999)
-    duration_seconds: int | None = Field(default=None, ge=0)
-    description: str | None = None
-    external_url: str | None = Field(
-        default=None, max_length=1024, description="Referenz auf den eigentlichen Track, z. B. Spotify-Link"
+    duration_seconds: int | None = Field(default=None, ge=0, le=MAX_DURATION_SECONDS)
+    description: str | None = Field(default=None, max_length=MAX_DESCRIPTION_LENGTH)
+    external_url: HttpUrlStr | None = Field(
+        default=None, description="Referenz auf den eigentlichen Track, z. B. Spotify-Link (nur http/https)"
     )
 
     model_config = ConfigDict(json_schema_extra={"examples": [{
@@ -69,7 +86,7 @@ class TrackCreate(BaseModel):
     }]})
 
 
-class AlbumCreate(BaseModel):
+class AlbumCreate(InputModel):
     """Album (oder Playlist) anlegen – die Tracks müssen schon einzeln im Katalog stehen."""
 
     type: Literal["album", "playlist"] = "album"
@@ -77,10 +94,11 @@ class AlbumCreate(BaseModel):
     artist: str | None = Field(default=None, max_length=255)
     genre: str | None = Field(default=None, max_length=100)
     release_year: int | None = Field(default=None, ge=1000, le=9999)
-    description: str | None = None
-    external_url: str | None = Field(default=None, max_length=1024)
+    description: str | None = Field(default=None, max_length=MAX_DESCRIPTION_LENGTH)
+    external_url: HttpUrlStr | None = None
     track_ids: list[uuid.UUID] = Field(
-        min_length=1, description="IDs der enthaltenen Tracks in Reihenfolge (siehe GET /music-items?type=track)"
+        min_length=1, max_length=MAX_TRACKS_PER_ITEM,
+        description="IDs der enthaltenen Tracks in Reihenfolge (siehe GET /music-items?type=track)"
     )
 
     model_config = ConfigDict(json_schema_extra={"examples": [{
@@ -90,26 +108,27 @@ class AlbumCreate(BaseModel):
     }]})
 
 
-class MusicItemUpdate(BaseModel):
+class MusicItemUpdate(InputModel):
     """Alle Felder optional – nur mitgeschickte Felder werden geändert."""
 
     # unbekannte Felder (z. B. "tracks" statt "track_ids") -> 422 statt stillem Ignorieren
-    model_config = ConfigDict(extra="forbid")
+    # (seit Übung 3 für alle Request-Bodys über InputModel geregelt)
 
     title: str | None = Field(default=None, min_length=1, max_length=255)
     artist: str | None = Field(default=None, max_length=255)
     album_name: str | None = Field(default=None, max_length=255)
     genre: str | None = Field(default=None, max_length=100)
     release_year: int | None = Field(default=None, ge=1000, le=9999)
-    duration_seconds: int | None = Field(default=None, ge=0)
-    description: str | None = None
-    external_url: str | None = Field(default=None, max_length=1024)
+    duration_seconds: int | None = Field(default=None, ge=0, le=MAX_DURATION_SECONDS)
+    description: str | None = Field(default=None, max_length=MAX_DESCRIPTION_LENGTH)
+    external_url: HttpUrlStr | None = None
     track_ids: list[uuid.UUID] | None = Field(
-        default=None, description="Nur bei Album/Playlist: ersetzt die komplette Trackliste"
+        default=None, max_length=MAX_TRACKS_PER_ITEM,
+        description="Nur bei Album/Playlist: ersetzt die komplette Trackliste"
     )
 
 
-class TrackAdd(BaseModel):
+class TrackAdd(InputModel):
     """Einen bestehenden Track an ein Album / eine Playlist anhängen."""
 
     track_id: uuid.UUID
@@ -132,11 +151,11 @@ class MusicItemDetail(MusicItemRead):
     tracks: list[MusicItemRead] = Field(description="Bei Album/Playlist: enthaltene Tracks")
 
 
-class CollectionAdd(BaseModel):
+class CollectionAdd(InputModel):
     """Item über die ID oder über den Titel angeben."""
 
     music_item_id: uuid.UUID | None = None
-    title: str | None = Field(default=None, examples=["Bohemian Rhapsody"])
+    title: str | None = Field(default=None, max_length=255, examples=["Bohemian Rhapsody"])
 
     model_config = ConfigDict(json_schema_extra={"examples": [{"title": "Bohemian Rhapsody"}]})
 
@@ -147,7 +166,7 @@ class CollectionAdd(BaseModel):
         return self
 
 
-class CollectionMark(BaseModel):
+class CollectionMark(InputModel):
     """Markierung ändern – nur mitgeschickte Felder werden geändert."""
 
     reaction: Reaction | None = Field(
@@ -178,10 +197,8 @@ class UserCollection(BaseModel):
     items: list[CollectionEntryRead]
 
 
-class CommentCreate(BaseModel):
+class CommentCreate(InputModel):
     """Nur der Kommentartext – der User kommt als eigener Parameter (user_id)."""
-
-    model_config = ConfigDict(extra="forbid")
 
     text: str = Field(min_length=1, max_length=2000, examples=["Absoluter Klassiker!"])
 
@@ -193,10 +210,8 @@ class CommentRead(BaseModel):
     created_at: datetime
 
 
-class RatingSet(BaseModel):
+class RatingSet(InputModel):
     """Nur die Sterne – der User kommt als eigener Parameter (user_id)."""
-
-    model_config = ConfigDict(extra="forbid")
 
     stars: int = Field(ge=1, le=5, examples=[5])
 
@@ -252,12 +267,21 @@ def find_item_by_title(db: Session, title: str) -> MusicItem:
 
 
 def get_caller(  # wird benötigt für feststellung von Admin oder User
-        db: DB, x_username: Annotated[str, Header(description="Username des Aufrufers (ersetzt den Login)")]
+        db: DB,
+        x_username: Annotated[str, Header(
+            max_length=50, description="Username des Aufrufers (ersetzt den Login – KEINE echte Authentifizierung)"
+        )],
 ) -> User:
-    """Dependency: wer schickt die Anfrage? (Header X-Username)"""
+    """Dependency: wer schickt die Anfrage? (Header X-Username)
+
+    ACHTUNG (Übung 3): Der Header kann von jedem Client frei gesetzt werden.
+    Wer 'X-Username: admin' schickt, ist Admin -> OWASP API2 Broken Authentication.
+    Echte Lösung: Login mit Passwort/Token (z. B. OAuth2/OIDC mit Keycloak, JWT prüfen).
+    """
     user = db.scalar(select(User).where(User.username == x_username))
     if user is None:
-        raise HTTPException(401, f"Unbekannter Aufrufer '{x_username}'")
+        # Übung 3: Eingabe nicht in die Fehlermeldung zurückspiegeln
+        raise HTTPException(401, "Unbekannter Aufrufer")
     return user
 
 
@@ -318,13 +342,21 @@ def get_entry(db: Session, user: User, item_id: uuid.UUID) -> CollectionEntry:
 # ===========================================================================
 @app.get("/music-items", response_model=list[MusicItemRead], tags=["Katalog"],
          summary="Alle Music Items (optional suchen / filtern)")
-def list_music_items(db: DB, search: str | None = None, type: MusicItemType | None = None):
-    stmt = select(MusicItem).order_by(MusicItem.type, MusicItem.title)
+def list_music_items(
+        db: DB,
+        # Übung 3: Suchbegriff begrenzt, NUL-Zeichen führen zu 422 statt 500
+        search: Annotated[str | None, Query(max_length=100), AfterValidator(reject_nul)] = None,
+        type: MusicItemType | None = None,
+        # Übung 3 (OWASP API4): nie unbegrenzt viele Einträge auf einmal ausliefern
+        limit: Annotated[int, Query(ge=1, le=500, description="Max. Anzahl Einträge")] = 200,
+        offset: Annotated[int, Query(ge=0, le=100_000, description="Einträge überspringen")] = 0,
+):
+    stmt = select(MusicItem).order_by(MusicItem.type, MusicItem.title, MusicItem.id)
     if search:
         stmt = stmt.where(or_(MusicItem.title.ilike(f"%{search}%"), MusicItem.artist.ilike(f"%{search}%")))
     if type:
         stmt = stmt.where(MusicItem.type == type)
-    return db.scalars(stmt).all()
+    return db.scalars(stmt.limit(limit).offset(offset)).all()
 
 
 @app.get("/music-items/{item_id}", response_model=MusicItemDetail, tags=["Katalog"],
@@ -381,6 +413,8 @@ def add_track_to_item(item_id: uuid.UUID, body: TrackAdd, db: DB, admin: Admin):
     item = get_item(db, item_id)
     if item.type == MusicItemType.track:
         raise HTTPException(422, "Tracks kann man nur zu Album oder Playlist hinzufügen")
+    if len(item.track_links) >= MAX_TRACKS_PER_ITEM:  # Übung 3: Obergrenze wie bei track_ids
+        raise HTTPException(422, f"Maximal {MAX_TRACKS_PER_ITEM} Tracks pro Album/Playlist")
 
     track = get_item(db, body.track_id)
     if track.type != MusicItemType.track:
@@ -491,6 +525,8 @@ def add_comment(
         item_id: uuid.UUID,
         body: CommentCreate,
         db: DB,
+        # ACHTUNG (Übung 3): user_id kommt ungeprüft vom Client -> jeder kann im Namen
+        # jedes Users kommentieren (OWASP API1 BOLA). Lösung: User aus geprüftem Token ableiten.
         user_id: Annotated[uuid.UUID, Query(description="ID des Users, der kommentiert (siehe GET /users)")],
 ):
     item, user = get_item(db, item_id), get_user_by_id(db, user_id)
@@ -516,6 +552,7 @@ def set_rating(
         item_id: uuid.UUID,
         body: RatingSet,
         db: DB,
+        # ACHTUNG (Übung 3): wie bei Kommentaren – Bewertungen im Namen anderer möglich (API1/API6)
         user_id: Annotated[uuid.UUID, Query(description="ID des Users, der bewertet (siehe GET /users)")],
 ):
     item, user = get_item(db, item_id), get_user_by_id(db, user_id)
@@ -534,16 +571,20 @@ def set_rating(
 # ===========================================================================
 @app.get("/", include_in_schema=False)
 def root():
-    """Startseite leitet direkt auf Swagger weiter."""
-    return RedirectResponse(url="/docs")
+    """Startseite leitet direkt auf Swagger weiter (wenn die Doku aktiviert ist)."""
+    if settings.docs_enabled:
+        return RedirectResponse(url="/docs")
+    return {"service": "Music Collection Manager API"}
 
 
 @app.get("/health/db", tags=["Health"], summary="Datenbankverbindung prüfen")
 def health_db(db: DB) -> dict:
     try:
-        version = db.execute(text("SELECT version()")).scalar_one()
         users = db.scalar(select(func.count()).select_from(User))
         items = db.scalar(select(func.count()).select_from(MusicItem))
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(503, f"Datenbank nicht erreichbar: {exc}") from exc
-    return {"status": "ok", "database": version, "users": users, "music_items": items}
+        # Übung 3 (OWASP API8): Details (Host, User, DB-Version) nur ins Log, nicht an den Client
+        logger.error("[security] Health-Check: Datenbank nicht erreichbar: %s", exc)
+        raise HTTPException(503, "Datenbank nicht erreichbar") from exc
+    # Übung 3: keine DB-Versionsangabe mehr ("PostgreSQL 17.x ...") – hilft nur Angreifern
+    return {"status": "ok", "users": users, "music_items": items}

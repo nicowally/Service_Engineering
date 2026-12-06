@@ -1,0 +1,189 @@
+# ===========================================================================
+# OWASP ZAP – Automation-Framework-Plan für den API-Scan (Übung 3, Topic 3)
+#
+# Was der Plan macht:
+#   1. Passive-Scan konfigurieren + bekannte False Positives markieren
+#   2. Header "X-Username" bei JEDEM Request setzen (unser simulierter Login)
+#   3. OpenAPI-Spezifikation von FastAPI importieren (/openapi.json) -> alle Endpoints
+#   4. Zusätzliche Requests mit ECHTEN IDs schicken (sonst endet fast alles mit 404)
+#   5. Aktiver Scan (greift die API wirklich an!) + Passive-Scan abwarten
+#   6. Reports als HTML, JSON und Markdown nach security/reports/ schreiben
+#
+# Start (empfohlen): ./security/run_security_scan.sh   (setzt alle Variablen automatisch)
+# Manuell mit Docker Desktop, aus dem Ordner music_backend (Test-API läuft auf Port 8001):
+#   docker run --rm -e TARGET_URL=http://host.docker.internal:8001 \
+#     -e USER_ID=... -e ITEM_ID=... -e TRACK_ID=... \
+#     -v "$(pwd)/security:/zap/wrk:rw" zaproxy/zap-stable \
+#     zap.sh -cmd -autorun /zap/wrk/zap-api-scan.yaml
+#   IDs: python -m security.probe_logic_flaws --base-url http://127.0.0.1:8001 --print-zap-ids
+#   Linux ohne Docker Desktop: zusätzlich --network host und TARGET_URL=http://127.0.0.1:8001
+# ZAP Desktop: Tab "Automation" -> Plan laden -> unten die vars anpassen -> Run.
+#
+# ACHTUNG: Der aktive Scan legt Datensätze an, ändert und löscht sie.
+# Nur gegen eine Test-Datenbank laufen lassen – nie gegen die gemeinsame Supabase-DB!
+# ===========================================================================
+env:
+  contexts:
+    - name: music-api
+      urls:
+        - ${TARGET_URL}
+  vars:
+    # Gleichnamige Umgebungsvariablen haben Vorrang (das Skript setzt sie automatisch)
+    TARGET_URL: http://host.docker.internal:8001
+    ITEM_ID: 00000000-0000-0000-0000-000000000000    # ein Album oder eine Playlist
+    TRACK_ID: 00000000-0000-0000-0000-000000000000   # ein Track, der NICHT in ITEM_ID enthalten ist
+    USER_ID: 00000000-0000-0000-0000-000000000000    # ein normaler User (Rolle user)
+  parameters:
+    failOnError: true
+    failOnWarning: false
+    progressToStdout: true
+
+jobs:
+  # --- 1. Passive Scan: läuft im Hintergrund über alle Antworten -----------------
+  - type: passiveScan-config
+    parameters:
+      maxAlertsPerRule: 10
+      scanOnlyInScope: true
+
+  # Triage als Code: geprüfte False Positives werden markiert statt gelöscht,
+  # damit sie im Report (Konfidenz "False Positive") nachvollziehbar bleiben.
+  - type: alertFilter
+    parameters:
+      deleteGlobalAlerts: false
+    alertFilters:
+      # user_id ist eine UUID, kein Geheimnis wie Passwort, Session-ID oder Token
+      - ruleId: 10024
+        ruleName: "Information Disclosure - Sensitive Information in URL"
+        newRisk: "False Positive"
+        parameter: user_id
+
+  # --- 2. "Login": jeder Request bekommt X-Username (fehlt sonst -> 422/401) -----
+  - type: replacer
+    parameters:
+      deleteAllRules: true
+    rules:
+      - description: "Simulierter Login über den Header X-Username"
+        matchType: req_header
+        matchString: X-Username
+        matchRegex: false
+        # fester Wert: der replacer-Job ersetzt keine ${...}-Variablen
+        replacementString: admin
+
+  # --- 3. Alle Endpoints aus der OpenAPI-Spezifikation importieren --------------
+  - type: openapi
+    parameters:
+      apiUrl: ${TARGET_URL}/openapi.json
+      targetUrl: ${TARGET_URL}
+      context: music-api
+
+  # --- 4. Requests mit echten IDs (Pfad-Parameter wie {item_id} kann ZAP nicht raten)
+  - type: requestor
+    parameters:
+      user: ""
+    requests:
+      - name: "Album/Playlist lesen"
+        url: ${TARGET_URL}/music-items/${ITEM_ID}
+        method: GET
+        responseCode: 200
+      - name: "Track ändern (Admin)"
+        url: ${TARGET_URL}/music-items/${TRACK_ID}
+        method: PATCH
+        headers:
+          - "Content-Type:application/json"
+        data: '{"genre": "Rock", "release_year": 1975, "duration_seconds": 200, "description": "ZAP", "external_url": "https://example.com/track"}'
+        responseCode: 200
+      - name: "Track an Album/Playlist anhängen (Admin)"
+        url: ${TARGET_URL}/music-items/${ITEM_ID}/tracks
+        method: POST
+        headers:
+          - "Content-Type:application/json"
+        data: '{"track_id": "${TRACK_ID}"}'
+      - name: "Kommentare lesen"
+        url: ${TARGET_URL}/music-items/${ITEM_ID}/comments
+        method: GET
+        responseCode: 200
+      - name: "Kommentar schreiben"
+        url: ${TARGET_URL}/music-items/${ITEM_ID}/comments?user_id=${USER_ID}
+        method: POST
+        headers:
+          - "Content-Type:application/json"
+        data: '{"text": "ZAP Testkommentar"}'
+        responseCode: 201
+      - name: "Bewertung lesen"
+        url: ${TARGET_URL}/music-items/${ITEM_ID}/rating
+        method: GET
+        responseCode: 200
+      - name: "Bewertung abgeben"
+        url: ${TARGET_URL}/music-items/${ITEM_ID}/rating?user_id=${USER_ID}
+        method: PUT
+        headers:
+          - "Content-Type:application/json"
+        data: '{"stars": 4}'
+        responseCode: 200
+      - name: "Sammlung eines Users lesen"
+        url: ${TARGET_URL}/users/${USER_ID}/collection?only_favourites=false
+        method: GET
+        responseCode: 200
+      - name: "Track zur Sammlung hinzufügen"
+        url: ${TARGET_URL}/users/${USER_ID}/collection
+        method: POST
+        headers:
+          - "Content-Type:application/json"
+        data: '{"music_item_id": "${TRACK_ID}"}'
+      - name: "Eintrag in der Sammlung markieren"
+        url: ${TARGET_URL}/users/${USER_ID}/collection/${TRACK_ID}
+        method: PATCH
+        headers:
+          - "Content-Type:application/json"
+        data: '{"reaction": "like", "is_favourite": true}'
+      - name: "Suche im Katalog"
+        url: ${TARGET_URL}/music-items?search=Queen&type=track
+        method: GET
+        responseCode: 200
+
+  - type: passiveScan-wait
+    parameters:
+      maxDuration: 5
+
+  # --- 5. Aktiver Scan: SQL-Injection, XSS, Path Traversal, Overflows, ... ------
+  - type: activeScan
+    parameters:
+      context: music-api
+      maxRuleDurationInMins: 5
+      maxScanDurationInMins: 30
+      # Rule-ID als Header X-ZAP-Scan-ID mitsenden -> im uvicorn-Log sieht man,
+      # welche ZAP-Regel einen Fehler (z. B. 500) ausgelöst hat
+      injectPluginIdInHeader: true
+    policyDefinition:
+      defaultStrength: medium
+      defaultThreshold: medium
+
+  - type: passiveScan-wait
+    parameters:
+      maxDuration: 10
+
+  # --- 6. Reports ----------------------------------------------------------------
+  - type: report
+    parameters:
+      template: traditional-html
+      reportDir: reports
+      reportFile: zap-report
+      reportTitle: "Music Collection Manager API – ZAP API Scan"
+      reportDescription: "Automatisierter DAST-Scan (OpenAPI-Import + aktiver Scan) gegen ${TARGET_URL}"
+  - type: report
+    parameters:
+      template: traditional-json
+      reportDir: reports
+      reportFile: zap-report
+  - type: report
+    parameters:
+      template: traditional-md
+      reportDir: reports
+      reportFile: zap-report
+      reportTitle: "Music Collection Manager API – ZAP API Scan"
+
+  # Optional für CI/CD: Pipeline schlägt fehl, sobald ein High-Alert gefunden wird
+  - type: exitStatus
+    enabled: false
+    parameters:
+      errorLevel: High
